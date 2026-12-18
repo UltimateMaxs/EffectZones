@@ -45,6 +45,12 @@ public class AttackLearner
     private const float DOT_FALLBACK_RADIUS = 6f;   // grid units, for effects whose size is unreadable
     private const float DOT_MAX_RADIUS = 15f;       // grid units: no ground effect counts as "inside" from farther
     private const long MIN_HIT_DELAY_MS = 50;       // a hit this soon after an attack starts belongs to an earlier one
+    private const float LASTING_MS = 300f;          // an attack that hurts at least this long is shown until it ends
+    private const long SPEED_EVERY_MS = 60;         // effects are measured this often for their speed
+    private const int CROWD = 4;                    // this many monsters attacking at once, near or ranged: a hit proves nothing
+    private const int CROWD_EFFECTS = 8;            // the same for effects in the air (one monster can make several)
+    private const int BIG_HIT_CHANCES = 10;         // after this many close sightings a single big hit ...
+    private const float BIG_HIT_MIN_RATE = 0.15f;   // ... only counts if at least this share of them hit
     private const int MAX_SAMPLES = 20;             // per list, oldest dropped first (keeps the file small)
     private const int MAX_OPEN = 300;               // open observations at once
     private const int MAX_LIVE_EFFECTS = 2000;
@@ -93,6 +99,8 @@ public class AttackLearner
     private Regex _bossExcludeRegex, _bossUtilityRegex;
     private HashSet<string> _areaBosses = new();
     private uint _areaBossesHash;
+    private const long BOSS_NEAR_MS = 1000;     // a boss counts as near this long after it was last seen
+    private long _bossSeenMs = -BOSS_NEAR_MS;
 
     // player pool tracking
     private double _lastPool = -1;
@@ -112,9 +120,14 @@ public class AttackLearner
     //   [3] radius (circle/ground) or half width (lane)
     //   [4],[5] lane direction (unit), [6] lane length
     //   [7] ms until the hit lands (timed zones; -1 for ground)
-    //   [8] hit rate when close (0-1), [9] 1 = big hit seen, [10] 1 = boss attack, [11] 1 = damage over time
+    //   [8] hit rate when close (0-1), [9] 1 = big hit seen, [11] 1 = damage over time
+    //   [12] % of life + energy shield one hit usually takes, 0 = not known
+    //   [13] 1 = strike or projectile with known timing: a dodge roll passes through it
+    //   [14] radius of the safe middle of a ring attack, 0 = none
+    //   [15] 1 = already landed and still hurting (beams, breath, flurries)
+    //   [10] 1 = from a boss: anything it does, and effects that appear while one is near
     // The list is replaced, never changed in place, so reading it from another plugin is safe.
-    public const int ZONE_FIELDS = 12;
+    public const int ZONE_FIELDS = 16;
     private const int MAX_ZONES = 64;
     private volatile List<float[]> _zones = new();
     public List<float[]> Zones => _zones;
@@ -161,6 +174,8 @@ public class AttackLearner
         public List<float> HitDistLine = new();     // player to the attack's lane (monster through aim, or an effect's flight path) at hit
         public List<float> HitAlong = new();        // how far along the lane the player was at hit
         public List<float> MissDistLine = new();
+        public List<float> HitSpans = new();        // from the first to the last hit of one attack, ms
+        public List<float> HitSizes = new();        // size of each clean hit, % of life + energy shield
         public DateTime LastSeenUtc;
 
         [JsonIgnore] public float HitRate => Seen == 0 ? 0 : Math.Min(1f, HitWeight / Seen);
@@ -219,6 +234,8 @@ public class AttackLearner
             HitDistLine = new List<float>(HitDistLine),
             HitAlong = new List<float>(HitAlong),
             MissDistLine = new List<float>(MissDistLine),
+            HitSizes = new List<float>(HitSizes),
+            HitSpans = new List<float>(HitSpans),
             LastSeenUtc = LastSeenUtc,
         };
 
@@ -226,9 +243,30 @@ public class AttackLearner
         {
             HitDistAim.Clear(); HitDistMonster.Clear(); HitProgress.Clear();
             MissDistAim.Clear(); MissDistMonster.Clear();
-            HitDistLine.Clear(); HitAlong.Clear(); MissDistLine.Clear();
+            HitDistLine.Clear(); HitAlong.Clear(); MissDistLine.Clear(); HitSizes.Clear(); HitSpans.Clear();
             if (!keepDelays) HitDelayMs.Clear();
         }
+    }
+
+    private static void TrackSpeed(LiveEffect fx, long now)
+    {
+        if (now - fx.LastPosMs < SPEED_EVERY_MS) return;
+        Vector2 pos;
+        try { pos = fx.Entity.GridPos; }
+        catch { return; }
+        if (fx.LastPosMs > 0)
+        {
+            var v = (pos - fx.LastPos) / ((now - fx.LastPosMs) / 1000f);
+            fx.Velocity = v.Length() < 3f ? Vector2.Zero : v;
+        }
+        fx.LastPos = pos;
+        fx.LastPosMs = now;
+    }
+
+    // What one hit usually takes (median), or the biggest one seen for attacks learned before sizes were kept.
+    private static float TypicalHit(AttackStats st)
+    {
+        return st.HitSizes.Count == 0 ? st.BiggestHitPct : Median(st.HitSizes);
     }
 
     private class Observation
@@ -236,6 +274,7 @@ public class AttackLearner
         public string Key;
         public string Label;
         public string SkillName;      // monster attacks: skill#animation, to see when the attack ends
+        public string RawName;        // monster attacks: the skill's own name (tells slams from strikes)
         public bool IsEffect;
         public bool IsBoss;
         public uint EntityId;
@@ -257,8 +296,10 @@ public class AttackLearner
         public bool ImpactFrozen;
         public float Blame;
         public bool FirstHitTaken;
+        public long FirstHitMs, LastHitMs;
         public bool Dodged;           // a dodge was made while it was open (CombatAgent told us)
-        public bool BossAttack;       // a real attack (not movement/stance) of a boss, see IsBossMonster
+        public bool FromBoss;         // anything a boss does, see IsBossMonster
+        public bool BossAttack;       // a real attack (not movement/stance) of a boss
         public float EstDelayMs;      // boss attacks: hit time estimated from the animation length
     }
 
@@ -289,6 +330,10 @@ public class AttackLearner
         public bool IsGround;         // has the game's GroundEffect component (pools, burning ground)
         public float WorldZ;
         public Vector2 FirstPos;      // where it was first seen, for the direction of moving effects
+        public Vector2 LastPos;       // for its speed
+        public long LastPosMs;
+        public Vector2 Velocity;      // grid units per second
+        public bool FromBoss;         // a boss was near while it was there (the game does not say who made it)
     }
 
     // ---------------------------------------------------------------- load / save
@@ -315,9 +360,9 @@ public class AttackLearner
             {
                 st.HitDistAim ??= new(); st.HitDistMonster ??= new(); st.HitDelayMs ??= new();
                 st.HitProgress ??= new(); st.MissDistAim ??= new(); st.MissDistMonster ??= new();
-                st.HitDistLine ??= new(); st.HitAlong ??= new(); st.MissDistLine ??= new();
+                st.HitDistLine ??= new(); st.HitAlong ??= new(); st.MissDistLine ??= new(); st.HitSizes ??= new(); st.HitSpans ??= new();
                 foreach (var l in new[] { st.HitDistAim, st.HitDistMonster, st.HitDelayMs, st.HitProgress, st.MissDistAim, st.MissDistMonster,
-                                          st.HitDistLine, st.HitAlong, st.MissDistLine })
+                                          st.HitDistLine, st.HitAlong, st.MissDistLine, st.HitSizes, st.HitSpans })
                     if (l.Count > MAX_SAMPLES) l.RemoveRange(0, l.Count - MAX_SAMPLES);
                 if (string.IsNullOrEmpty(st.Verdict)) st.Verdict = "learning";
 
@@ -620,6 +665,7 @@ public class AttackLearner
             Key = key,
             Label = label,
             IsEffect = true,
+            IsBoss = now - _bossSeenMs < BOSS_NEAR_MS,
             EntityId = entity.Id,
             StartMs = now,
             EndMs = now + S.EffectWindowMs.Value,
@@ -750,9 +796,29 @@ public class AttackLearner
         return radius > 0;
     }
 
+    // Ground in a boss fight that is not learned yet: dangerous until it turns out harmless, like the
+    // boss's attacks (Treat Boss Attacks As Dangerous). Only real ground effects of the hostile side
+    // with a size from the game; other effects are too often just decoration.
+    private bool BossGround(LiveEffect fx, AttackStats st, out float[] zone)
+    {
+        zone = null;
+        if (!fx.FromBoss || !fx.IsGround || !S.TreatBossAttacksAsDangerous.Value) return false;
+        if (st != null && st.Verdict != "learning") return false;
+        try
+        {
+            if (!fx.Entity.IsHostile) return false;
+            float radius = EffectZones.EffectRadiusGrid(fx.Entity) ?? fx.RadiusGrid;
+            if (radius <= 0) return false;
+            zone = Zone(2, fx.Entity.GridPos, radius, Vector2.Zero, 0, -1f, st ?? new AttackStats(), true);
+            return true;
+        }
+        catch { return false; }
+    }
+
     private void BuildZones(Vector2 playerGrid, long now)
     {
         var zones = new List<float[]>();
+        bool bossNear = now - _bossSeenMs < BOSS_NEAR_MS;
 
         foreach (var o in _open)
         {
@@ -760,13 +826,32 @@ public class AttackLearner
             if (!_stats.TryGetValue(o.Key, out var st)) continue;
             if (!MonsterZone(o, st, now, out int kind, out var at, out float radius, out var dir, out float length, out float msUntil))
                 continue;
-            if (msUntil < -150f) continue;    // already landed
-            zones.Add(Zone(kind, at, radius, dir, length, msUntil, st, o.BossAttack));
+            bool lasting = false;
+            if (msUntil < -150f)    // already landed
+            {
+                // Beams, breath and flurries keep hurting for a while: usually this long.
+                float span = st.HitSpans.Count >= 3 ? Median(st.HitSpans) : 0f;
+                if (span < LASTING_MS || msUntil < -(span + 150f)) continue;
+                lasting = true;
+                msUntil = 0f;
+            }
+            bool through = !lasting && st.HitDelayMs.Count >= 3 && o.GameRadius <= 0 && DangerShapes.CanRollThrough(o.Key, o.RawName);
+            float middle = kind == 0 && st.HitDistAim.Count >= 3
+                ? DangerShapes.SafeMiddle(st.AnchorAtMonster ? st.HitDistMonster : st.HitDistAim,
+                                          st.AnchorAtMonster ? st.MissDistMonster : st.MissDistAim) : 0f;
+            zones.Add(Zone(kind, at, radius, dir, length, msUntil, st, o.FromBoss, through, middle, lasting));
         }
 
         foreach (var fx in _liveEffects.Values)
         {
-            if (!_stats.TryGetValue(fx.Key, out var st) || st.Verdict != "danger") continue;
+            if (bossNear) fx.FromBoss = true;
+            TrackSpeed(fx, now);
+            _stats.TryGetValue(fx.Key, out var st);
+            if (st?.Verdict != "danger")
+            {
+                if (BossGround(fx, st, out var ground)) zones.Add(ground);
+                continue;
+            }
             Vector2 pos;
             try { pos = fx.Entity.GridPos; }
             catch { continue; }
@@ -779,18 +864,39 @@ public class AttackLearner
                     var dir = DirOf(pos, landing);
                     if (dir != Vector2.Zero)
                     {
-                        zones.Add(Zone(1, pos, st.Radius, dir, Vector2.Distance(pos, landing), msUntil, st));
+                        zones.Add(Zone(1, pos, st.Radius, dir, Vector2.Distance(pos, landing), msUntil, st, fx.FromBoss));
                         continue;
                     }
                 }
-                if (st.Radius > 0) zones.Add(Zone(0, landing, st.Radius, Vector2.Zero, 0, msUntil, st));
+                if (st.Radius > 0) zones.Add(Zone(0, landing, st.Radius, Vector2.Zero, 0, msUntil, st, fx.FromBoss));
                 continue;
             }
 
             float gameRadius = EffectZones.EffectRadiusGrid(fx.Entity) ?? fx.RadiusGrid;
             float radiusGrid = gameRadius > 0 ? gameRadius : st.Radius;
             if (radiusGrid <= 0) continue;
-            zones.Add(Zone(2, pos, radiusGrid, Vector2.Zero, 0, -1f, st));
+
+            if (!fx.IsGround && st.DotHits < 3)
+            {
+                // In the air: timed by its real speed. Orbs that chase the player are covered as well.
+                // Slow ones near a boss stay a moving danger spot (below), which is walked away from.
+                bool slow = fx.FromBoss && fx.Velocity.Length() < DangerShapes.OUTWALK_SPEED;
+                if (fx.Velocity != Vector2.Zero && !slow)
+                {
+                    if (DangerShapes.Arrives(pos, fx.Velocity, radiusGrid, playerGrid, out var flyDir, out float flyLength,
+                                             out float flyMs, out bool projectile))
+                        zones.Add(Zone(1, pos, radiusGrid, flyDir, flyLength, flyMs, st, fx.FromBoss, projectile));
+                    continue;
+                }
+                // Lying still with a fuse (beacons, bombs, volatile plants): leave before it goes off.
+                if (fx.Velocity == Vector2.Zero && DangerShapes.HasFuse(st.HitDelayMs, out float fuse))
+                {
+                    float left = fuse - (now - fx.FirstMs);
+                    if (left > -150f) zones.Add(Zone(0, pos, radiusGrid, Vector2.Zero, 0, left, st, fx.FromBoss));
+                    continue;
+                }
+            }
+            zones.Add(Zone(2, pos, radiusGrid, Vector2.Zero, 0, -1f, st, fx.FromBoss));
         }
 
         if (zones.Count > MAX_ZONES)
@@ -799,10 +905,11 @@ public class AttackLearner
     }
 
     private static float[] Zone(int kind, Vector2 at, float radius, Vector2 dir, float length, float msUntil, AttackStats st,
-                                bool boss = false) => new[]
+                                bool boss, bool rollThrough = false, float safeMiddle = 0f, bool lasting = false) => new[]
     {
         kind, at.X, at.Y, radius, dir.X, dir.Y, length, msUntil,
-        st.NearHitRate, st.BigHits > 0 ? 1f : 0f, st.Boss || boss ? 1f : 0f, st.DotHits >= 3 ? 1f : 0f,
+        st.NearHitRate, st.BigHits > 0 ? 1f : 0f, boss ? 1f : 0f, st.DotHits >= 3 ? 1f : 0f,
+        TypicalHit(st), rollThrough ? 1f : 0f, safeMiddle, lasting ? 1f : 0f,
     };
 
     // CombatAgent dodged at this spot: attacks open near it that do not hit afterwards are not
@@ -857,13 +964,17 @@ public class AttackLearner
                     _monsters[m.Id] = st;
                 }
                 st.LastSeenMs = now;
+                string monsterPath = StripInstance(m.Path);
+                bool boss = IsBossMonster(m, monsterPath);
+                if (boss) _bossSeenMs = now;
 
                 bool usingAbility = actor.Action.HasFlag(ActionFlags.UsingAbility);
                 var action = actor.CurrentAction;
                 var skill = action?.Skill;
-                string skillName = null;
+                string skillName = null, rawName = null;
                 if (skill != null)
                 {
+                    try { rawName = skill.Name; } catch { }
                     try { skillName = !string.IsNullOrEmpty(skill.InternalName) ? skill.InternalName : skill.Name; }
                     catch { skillName = null; }
                 }
@@ -891,12 +1002,12 @@ public class AttackLearner
                     var (radius, radius2) = SkillRadius(skill);
                     try { _plugin.Inspector?.OnAttackStart(m, actor, skill, StripInstance(m.Path) + "|" + skillKey, playerGrid); }
                     catch { }
-                    string monsterPath = StripInstance(m.Path);
                     _open.Add(new Observation
                     {
                         Key = "monster|" + monsterPath + "|" + skillKey,
                         Label = monsterPath.Split('/').Last() + " " + skillKey,
                         SkillName = skillKey,
+                        RawName = rawName,
                         IsEffect = false,
                         EntityId = m.Id,
                         StartMs = now,
@@ -909,7 +1020,8 @@ public class AttackLearner
                         WorldZ = m.Pos.Z,
                         IsBoss = m.Rarity == MonsterRarity.Unique,
                         GameRadius = radius,
-                        BossAttack = IsBossMonster(m, monsterPath) && !IsBossUtilitySkill(skillName),
+                        FromBoss = boss,
+                        BossAttack = boss && !IsBossUtilitySkill(skillName) && !DangerShapes.IsNoAttack(skillName) && !DangerShapes.IsNoAttack(rawName),
                         EstDelayMs = EstimateDelay(animController),
                     });
                     if (radius > 0 || radius2 > 0)
@@ -1161,12 +1273,29 @@ public class AttackLearner
             .OrderBy(c => c.dist).Select(c => c.o).FirstOrDefault();
         if (nearest == null)
         {
+            // All of them have hit before: the attack goes on (a beam, a breath, a flurry).
+            var again = candidates.Where(c => c.o.Key == lead.key).OrderBy(c => c.dist).Select(c => c.o).FirstOrDefault();
+            if (again != null) again.LastHitMs = hitAt;
             _dirty = true;
             return;
         }
 
         var lo = nearest;
+        // All damage within HIT_SUM_MS arrives here as one hit. In a crowd that is the sum of many small
+        // ones and nobody can tell whose: the blame is shared above, but the hit teaches no reach, timing
+        // or size, and never counts as a big hit. Attacks of a boss stand out enough to be trusted.
+        int attackers = candidates.Where(c => !c.o.IsEffect).Select(c => c.o.EntityId).Distinct().Count();
+        if (!lo.IsBoss)
+        {
+            if (attackers >= CROWD || candidates.Count(c => c.o.IsEffect) >= CROWD_EFFECTS)
+            {
+                _dirty = true;
+                return;
+            }
+            hitPct /= Math.Max(1, attackers);
+        }
         lo.FirstHitTaken = true;
+        lo.FirstHitMs = lo.LastHitMs = hitAt;
         var st = Get(lo);
         if (lo.IsBoss) st.Boss = true;
         Add(st.HitDistAim, Vector2.Distance(playerGrid, lo.Aim));
@@ -1182,6 +1311,7 @@ public class AttackLearner
             if (prog >= 0) Add(st.HitProgress, prog);
         }
         Add(st.HitDelayMs, hitAt - lo.StartMs);
+        Add(st.HitSizes, hitPct);
         st.BiggestHitPct = Math.Max(st.BiggestHitPct, MathF.Round(hitPct, 1));
         if (S.BigHitInstantDanger.Value && hitPct >= S.BigHitPercent.Value)
         {
@@ -1265,6 +1395,7 @@ public class AttackLearner
 
             var st = Get(o);
             if (o.IsBoss) st.Boss = true;
+            if (o.FirstHitTaken) Add(st.HitSpans, o.LastHitMs - o.FirstHitMs);
             st.Seen++;
             st.HitWeight += Math.Min(1f, o.Blame);
             st.LastSeenUtc = DateTime.UtcNow;
@@ -1320,7 +1451,9 @@ public class AttackLearner
         float nearRate = st.NearHitRate;
         bool danger = st.Seen >= S.MinObservations.Value && st.HitDelayMs.Count >= 3 && nearRate >= S.MinHitRate.Value;
         // One-big-hit rule: a single clean hit of at least Big Hit Percent marks it dangerous at once.
-        if (!danger && S.BigHitInstantDanger.Value && st.BigHits > 0 && st.HitDelayMs.Count > 0) danger = true;
+        // Taken back if it stays the only one and the attack hardly ever hits (not for bosses).
+        bool oneOff = !st.Boss && st.BigHits == 1 && st.HitWeight + st.NearMisses >= BIG_HIT_CHANCES && nearRate < BIG_HIT_MIN_RATE;
+        if (!danger && S.BigHitInstantDanger.Value && st.BigHits > 0 && !oneOff && st.HitDelayMs.Count > 0) danger = true;
         bool harmless = !danger && !dot && st.NearMisses >= S.HarmlessAfterSeen.Value &&
                         nearRate <= S.HarmlessMaxHitRate.Value;
 

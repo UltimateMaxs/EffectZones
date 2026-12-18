@@ -106,7 +106,7 @@ public class EffectZonesSettings : ISettings
         [Menu("Min Hit Rate", "An attack is only drawn as dangerous if at least this share of its uses hit you")]
         public RangeNode<float> MinHitRate { get; set; } = new RangeNode<float>(0.3f, 0.05f, 1f);
 
-        [Menu("Treat Boss Attacks As Dangerous", "Every real attack of a boss (unique monsters and the area's bosses) counts as dangerous from the first time, before anything is learned. Movement, stance and idle skills are left out (Boss Utility Skills)")]
+        [Menu("Treat Boss Attacks As Dangerous", "Every real attack of a boss (unique monsters and the area's bosses) counts as dangerous from the first time, before anything is learned, and so does hostile ground that appears while a boss is near. Movement, stance and idle skills are left out (Boss Utility Skills)")]
         public ToggleNode TreatBossAttacksAsDangerous { get; set; } = new ToggleNode(true);
 
         [Menu("Boss Default Radius", "Grid units: area of a boss attack around where it aims, until its real area is learned")]

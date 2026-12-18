@@ -1,4 +1,4 @@
-﻿﻿﻿using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -46,6 +46,8 @@ public class AttackLearner
     private const float DOT_MAX_RADIUS = 15f;       // grid units: no ground effect counts as "inside" from farther
     private const long MIN_HIT_DELAY_MS = 50;       // a hit this soon after an attack starts belongs to an earlier one
     private const float LASTING_MS = 300f;          // an attack that hurts at least this long is shown until it ends
+    private const float MELEE_MAX_DIST = 45f;       // grid units
+    private const float UNKNOWN_SPREAD_MS = 200f;
     private const long SPEED_EVERY_MS = 60;         // effects are measured this often for their speed
     private const int CROWD = 4;                    // this many monsters attacking at once, near or ranged: a hit proves nothing
     private const int CROWD_EFFECTS = 8;            // the same for effects in the air (one monster can make several)
@@ -57,7 +59,7 @@ public class AttackLearner
     private const long LIVE_EFFECT_MAX_MS = 60000;
     private const long SAVE_EVERY_MS = 30000;
     private const long SUMMARY_EVERY_MS = 1000;
-    private const int CURRENT_REV = 5;              // 2: misses re-measured; 3: keyed by animation; 4: lanes; 5: landing points
+    private const int CURRENT_REV = 6;              // 2: misses re-measured; 3: keyed by animation; 4: lanes; 5: landing points; 6: far melee
     private const float MAX_TRAVEL_DIST = 150f;     // grid units: a landing point farther than this is not believed
     private const float LANE_MAX_LENGTH = 120f;     // grid units a projectile lane is followed for
     private const float MIN_DIR_LENGTH = 2f;        // grid units: shorter than this has no usable direction
@@ -125,9 +127,11 @@ public class AttackLearner
     //   [13] 1 = strike or projectile with known timing: a dodge roll passes through it
     //   [14] radius of the safe middle of a ring attack, 0 = none
     //   [15] 1 = already landed and still hurting (beams, breath, flurries)
+    //   [16] how far the hit time usually is off, ms
+    //   [17] how fast the radius grows (minus: shrinks), [18],[19] speed of the centre: grid units per second
     //   [10] 1 = from a boss: anything it does, and effects that appear while one is near
     // The list is replaced, never changed in place, so reading it from another plugin is safe.
-    public const int ZONE_FIELDS = 16;
+    public const int ZONE_FIELDS = 20;
     private const int MAX_ZONES = 64;
     private volatile List<float[]> _zones = new();
     public List<float[]> Zones => _zones;
@@ -248,6 +252,10 @@ public class AttackLearner
         }
     }
 
+    // Half the range in which most hits of an attack landed. Unknown until there are enough of them.
+    private static float DelaySpread(AttackStats st) =>
+        st.HitDelayMs.Count < 3 ? UNKNOWN_SPREAD_MS : (Percentile(st.HitDelayMs, 0.85f) - Percentile(st.HitDelayMs, 0.15f)) / 2f;
+
     private static void TrackSpeed(LiveEffect fx, long now)
     {
         if (now - fx.LastPosMs < SPEED_EVERY_MS) return;
@@ -259,6 +267,13 @@ public class AttackLearner
             var v = (pos - fx.LastPos) / ((now - fx.LastPosMs) / 1000f);
             fx.Velocity = v.Length() < 3f ? Vector2.Zero : v;
         }
+        float radius = EffectZones.EffectRadiusGrid(fx.Entity) ?? 0f;
+        if (radius > 0f && fx.LastRadius > 0f)
+        {
+            float g = (radius - fx.LastRadius) / ((now - fx.LastPosMs) / 1000f);
+            fx.Growth = Math.Abs(g) is > 4f and < 200f ? g : 0f;
+        }
+        fx.LastRadius = radius;
         fx.LastPos = pos;
         fx.LastPosMs = now;
     }
@@ -333,6 +348,7 @@ public class AttackLearner
         public Vector2 LastPos;       // for its speed
         public long LastPosMs;
         public Vector2 Velocity;      // grid units per second
+        public float LastRadius, Growth;    // size, and how fast it grows or shrinks
         public bool FromBoss;         // a boss was near while it was there (the game does not say who made it)
     }
 
@@ -407,6 +423,11 @@ public class AttackLearner
                 kv.Value.HitDistAim.Clear();
                 kv.Value.MissDistAim.Clear();
             }
+            // Rev 6: this melee hit was blamed on it from 70 grid units away (see IsPlainMelee). Learned again.
+            const string FAR_MELEE = "monster|Metadata/Monsters/Parasites/FishParasite|melee#0";
+            if (loaded.TryGetValue(FAR_MELEE, out var far) && far.Rev < 6 && far.HitDistMonster.Count > 0 &&
+                far.HitDistMonster.Min() > MELEE_MAX_DIST)
+                loaded.Remove(FAR_MELEE);
             foreach (var st in loaded.Values) st.Rev = CURRENT_REV;
             _stats = loaded;
             _dirty = true;
@@ -809,7 +830,7 @@ public class AttackLearner
             if (!fx.Entity.IsHostile) return false;
             float radius = EffectZones.EffectRadiusGrid(fx.Entity) ?? fx.RadiusGrid;
             if (radius <= 0) return false;
-            zone = Zone(2, fx.Entity.GridPos, radius, Vector2.Zero, 0, -1f, st ?? new AttackStats(), true);
+            zone = Zone(2, fx.Entity.GridPos, radius, Vector2.Zero, 0, -1f, st ?? new AttackStats(), true, growth: fx.Growth, speed: fx.Velocity);
             return true;
         }
         catch { return false; }
@@ -885,7 +906,7 @@ public class AttackLearner
                 {
                     if (DangerShapes.Arrives(pos, fx.Velocity, radiusGrid, playerGrid, out var flyDir, out float flyLength,
                                              out float flyMs, out bool projectile))
-                        zones.Add(Zone(1, pos, radiusGrid, flyDir, flyLength, flyMs, st, fx.FromBoss, projectile));
+                        zones.Add(Zone(1, pos, radiusGrid, flyDir, flyLength, flyMs, st, fx.FromBoss, projectile, spread: 60f));
                     continue;
                 }
                 // Lying still with a fuse (beacons, bombs, volatile plants): leave before it goes off.
@@ -896,7 +917,7 @@ public class AttackLearner
                     continue;
                 }
             }
-            zones.Add(Zone(2, pos, radiusGrid, Vector2.Zero, 0, -1f, st, fx.FromBoss));
+            zones.Add(Zone(2, pos, radiusGrid, Vector2.Zero, 0, -1f, st, fx.FromBoss, growth: fx.Growth, speed: fx.Velocity));
         }
 
         if (zones.Count > MAX_ZONES)
@@ -905,11 +926,13 @@ public class AttackLearner
     }
 
     private static float[] Zone(int kind, Vector2 at, float radius, Vector2 dir, float length, float msUntil, AttackStats st,
-                                bool boss, bool rollThrough = false, float safeMiddle = 0f, bool lasting = false) => new[]
+                                bool boss, bool rollThrough = false, float safeMiddle = 0f, bool lasting = false,
+                                float spread = -1f, float growth = 0f, Vector2 speed = default) => new[]
     {
         kind, at.X, at.Y, radius, dir.X, dir.Y, length, msUntil,
         st.NearHitRate, st.BigHits > 0 ? 1f : 0f, boss ? 1f : 0f, st.DotHits >= 3 ? 1f : 0f,
         TypicalHit(st), rollThrough ? 1f : 0f, safeMiddle, lasting ? 1f : 0f,
+        spread >= 0f ? spread : DelaySpread(st), growth, speed.X, speed.Y,
     };
 
     // CombatAgent dodged at this spot: attacks open near it that do not hit afterwards are not
@@ -1224,6 +1247,8 @@ public class AttackLearner
         }
     }
 
+    private static bool IsPlainMelee(string key) => key.Contains("|melee#", StringComparison.Ordinal);
+
     private void Blame(Vector2 playerGrid, long hitAt, float hitPct)
     {
         var candidates = new List<(Observation o, float dist, float weight)>();
@@ -1237,6 +1262,10 @@ public class AttackLearner
             float dSrc = Vector2.Distance(playerGrid, CurrentSourcePos(o));
             float dLine = LaneDist(playerGrid, o.Origin, o.Dir, out _);
             float d = o.IsEffect ? Math.Min(dAim, dLine) : Math.Min(Math.Min(dAim, dSrc), dLine);
+
+            // Plain melee does not reach this far, even if the player stands in the line the monster faces:
+            // the hit came from something else. Bosses can be bigger.
+            if (!o.IsEffect && !o.IsBoss && Math.Min(dAim, dSrc) > MELEE_MAX_DIST && IsPlainMelee(o.Key)) continue;
 
             // Learned attacks: trust what is already known about their reach.
             if (_stats.TryGetValue(o.Key, out var known) && known.HitDistAim.Count >= 5)
@@ -1496,11 +1525,14 @@ public class AttackLearner
 
         if (S.ShowLearnedZones.Value)
         {
+            bool onlyLearned = S.DrawOnlyLearned.Value;
             // Monster attacks that are happening right now.
             foreach (var o in _open)
             {
                 if (o.IsEffect) continue;
                 if (!_stats.TryGetValue(o.Key, out var st)) continue;
+                // Drawing only: boss attacks that are still a guess are shared for dodging all the same.
+                if (onlyLearned && st.Verdict != "danger") continue;
                 bool trusted = MonsterZone(o, st, now, out int zKind, out var zAt, out float zRadius, out var zDir,
                                            out float zLength, out float zMs);
 
@@ -1536,6 +1568,7 @@ public class AttackLearner
             {
                 if (!_stats.TryGetValue(fx.Key, out var st)) continue;
                 bool trusted = st.Verdict == "danger";
+                if (!trusted && onlyLearned) continue;
                 if (!trusted && (st.Verdict != "learning" || !S.ShowStillLearning.Value)) continue;
 
                 Vector2 pos;

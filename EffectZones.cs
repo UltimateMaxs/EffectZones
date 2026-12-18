@@ -2,11 +2,13 @@
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using ExileCore2;
 using ExileCore2.PoEMemory.Components;
+using ExileCore2.PoEMemory.Elements;
 using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.Shared.Enums;
 using ExileCore2.Shared.Nodes;
@@ -27,6 +29,11 @@ public class EffectZones : BaseSettingsPlugin<EffectZonesSettings>
     private readonly ConcurrentBag<uint> soundAlertCache = new();
     private readonly Stopwatch soundAlertTimer = Stopwatch.StartNew();
     private readonly TimeSpan soundAlertCooldown = TimeSpan.FromSeconds(5);
+
+    private AttackLearner _learner;
+    public Inspector Inspector { get; private set; }
+    private BuildLog _buildLog;
+    public string LearnedAttacksFile => Path.Combine(DirectoryFullName ?? ".", "LearnedAttacks.json");
 
     public override bool Initialise()
     {
@@ -52,12 +59,51 @@ public class EffectZones : BaseSettingsPlugin<EffectZonesSettings>
             Settings.UnknownEffects.Content.Clear();
             Settings.LethalUnknownEffects.Content.Clear();
         };
+        _learner = new AttackLearner(this);
+        _learner.Load();
+        Inspector = new Inspector(this);
+        _buildLog = new BuildLog(this);
+
+        // Shared with other plugins (CombatAgent's dodge): the current danger zones, and a way to
+        // report a dodge so dodged attacks are not learned as misses.
+        try
+        {
+            GameController.PluginBridge.SaveMethod("EffectZones.GetDangerZones",
+                (Func<List<float[]>>)(() => _learner?.Zones ?? new List<float[]>()));
+            GameController.PluginBridge.SaveMethod("EffectZones.NotifyDodge",
+                (Action<float, float>)((x, y) => _learner?.NotifyDodge(new System.Numerics.Vector2(x, y))));
+        }
+        catch (Exception ex)
+        {
+            DebugWindow.LogError($"[EffectZones] could not share danger zones: {ex.Message}");
+        }
+        Settings.Learning.ResetLearnedAttacks.OnPressed += () => _learner.Reset();
         return true;
     }
 
     public override void Tick()
     {
         _ingameUi = GameController.Game.IngameState.IngameUi;
+        try { _learner?.Tick(); }
+        catch (Exception ex) { DebugWindow.LogError($"[EffectZones] learning tick failed: {ex.Message}"); }
+        try { Inspector?.Tick(); }
+        catch (Exception ex) { DebugWindow.LogError($"[EffectZones] inspector tick failed: {ex.Message}"); }
+        try { _buildLog?.Tick(); }
+        catch (Exception ex) { DebugWindow.LogError($"[EffectZones] build log tick failed: {ex.Message}"); }
+    }
+
+    public override void AreaChange(AreaInstance area)
+    {
+        _learner?.AreaChange();
+    }
+
+    public override void Dispose()
+    {
+        _learner?.Save(wait: true);
+        Inspector?.Flush();
+        _buildLog?.Flush(wait: true);
+        entityCache.Dispose();
+        base.Dispose();
     }
 
     private bool IsMatch(string template, string path)
@@ -130,6 +176,10 @@ public class EffectZones : BaseSettingsPlugin<EffectZonesSettings>
                 continue;
             }
 
+            // Ground effects (not monsters) feed the attack learner, matched to a group or not.
+            if (!entity.HasComponent<Monster>())
+                _learner?.SeeEffect(entity, baseEntity.Path);
+
             var matchingGroup = Settings.EntityGroups.Content.FirstOrDefault(g => g.PathTemplates.Content.Any(p => IsMatch(p.Value, baseEntity.Path)));
             if (matchingGroup != null)
             {
@@ -200,6 +250,28 @@ public class EffectZones : BaseSettingsPlugin<EffectZonesSettings>
 
             HandleLethalEntities(entity);
         }
+
+        try { _learner?.Render(Graphics); }
+        catch (Exception ex) { DebugWindow.LogError($"[EffectZones] learning render failed: {ex.Message}"); }
+    }
+
+    // An effect's radius in grid units (its base size times its scale), or null when unreadable.
+    public static float? EffectRadiusGrid(Entity entity)
+    {
+        try
+        {
+            if (entity == null || !entity.TryGetComponent<Animated>(out var animated)) return null;
+            float? baseRadius = entity.TryGetComponent<GroundEffect>(out var effect) && effect.EffectDescription?.BaseSize is { } groundEffectSize
+                                ? groundEffectSize
+                                : animated.MiscAnimated?.BaseSize;
+            if (baseRadius == null) return null;
+            var scale = entity.GetComponent<Positioned>()?.Scale ?? 1f;
+            return baseRadius.Value * scale * WorldToGridConversion;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private bool PlayerInEffect(Entity entity)
@@ -209,7 +281,8 @@ public class EffectZones : BaseSettingsPlugin<EffectZonesSettings>
                             ? groundEffectSize
                             : animated.MiscAnimated?.BaseSize;
         if (baseRadius == null) return false;
-        return entity.DistancePlayer <= (baseRadius * WorldToGridConversion);
+        var scale = entity.GetComponent<Positioned>()?.Scale ?? 1f;
+        return entity.DistancePlayer <= (baseRadius * scale * WorldToGridConversion);
     }
 
     private void HandleLethalEntities(Entity entity)
@@ -223,9 +296,10 @@ public class EffectZones : BaseSettingsPlugin<EffectZonesSettings>
             var recentEntities = entityCache.GetAll();
             foreach (var recentEntity in recentEntities.Where(PlayerInEffect))
             {
-                var animated = entity.GetComponent<Animated>();
-                var baseEntity = animated.BaseAnimatedObjectEntity;
-                var path = baseEntity.Path;
+                // Was entity (the one being drawn), which recorded the wrong path.
+                var baseEntity = recentEntity.GetComponent<Animated>()?.BaseAnimatedObjectEntity;
+                var path = baseEntity?.Path;
+                if (string.IsNullOrEmpty(path)) continue;
                 if (!Settings.LethalUnknownEffects.Content.Any(x => x.Value == path))
                 {
                     Settings.LethalUnknownEffects.Content.Add(new TextNode(path));

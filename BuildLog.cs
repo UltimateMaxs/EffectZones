@@ -13,7 +13,7 @@ using Newtonsoft.Json;
 namespace EffectZones;
 
 // Build log: writes how the player's own skills, buffs and stats change during a fight, to find
-// values the HUD does not name (above all Glory) and to tune a CombatAgent profile.
+// values the HUD does not name and to tune a CombatAgent profile.
 // Read-only: it presses nothing, writes nothing to the game and draws nothing.
 //
 // One file per HUD session: BuildLog_<time>.jsonl in the plugin folder. Only changes are written.
@@ -25,15 +25,13 @@ namespace EffectZones;
 //   stat      player stats about glory, rage, charges, speed and empowered attacks
 //   vitals    life / mana / energy shield / ward after a change of 5 points of percent
 //   pack      monsters near the player, and the life and debuffs of rares and uniques
-//   gloryFound / gloryValue / gloryHome   where the Glory of a skill is kept, how it moves, and the
-//             memory and pointers around it (see GloryFinder); gloryRoots = the known addresses
 public class BuildLog
 {
     private const long SKILL_EVERY_MS = 50;
     private const long SLOW_EVERY_MS = 500;
     private const long FLUSH_EVERY_MS = 2000;
-    private const int CONTAINER_OFFSET = 0xC8;  // ActorSkill -> skills container (see CombatAgent's CooldownMemory)
 
+    private const string BAR_SKILLS = "Sandblast, ShockAndAwe, WarBanner";     // skill bar icons to follow
     private static readonly string[] StatParts =
         { "Glory", "Rage", "FrenzyCharge", "Empowered", "Exerted", "AttackSpeed", "MovementSpeed", "Berserk" };
 
@@ -43,7 +41,6 @@ public class BuildLog
     private readonly Dictionary<string, string> _last = new();                     // last text written per key
     private readonly Dictionary<string, Dictionary<string, int>> _lastStats = new();
     private readonly Dictionary<string, int> _buffs = new();
-    private readonly Dictionary<string, int> _gloryCaps = new();
     private readonly object _fileLock = new();
     private Task _writeTask = Task.CompletedTask;
     private string _path;
@@ -78,8 +75,6 @@ public class BuildLog
             var tracked = Tracked(actor, S.BuildLogSkills.Value);
             Try("skills", () => Skills(tracked));
             Try("buffs", () => PlayerBuffs(player));
-            if (S.GlorySearch.Value)
-                Try("glory", () => GlorySearch(now, player, actor, Tracked(actor, S.GlorySkills.Value)));
             if (now - _slowAt >= SLOW_EVERY_MS)
             {
                 _slowAt = now;
@@ -212,7 +207,7 @@ public class BuildLog
 
     private void SkillBar()
     {
-        var want = Split(S.GlorySkills.Value);
+        var want = Split(BAR_SKILLS);
         var icons = Gc.IngameState.IngameUi.SkillBar?.Skills;
         if (icons == null) return;
         int i = 0;
@@ -299,57 +294,6 @@ public class BuildLog
         Changed("pack", "pack", new Dictionary<string, object>
         {
             ["r22"] = r22, ["r45"] = r45, ["r60"] = r60, ["elites"] = elites,
-        });
-    }
-
-    // ---------------------------------------------------------------- search for the Glory value
-
-    // The buff that shows a Glory skill was really cast.
-    private static readonly Dictionary<string, string> GloryBuffs = new()
-    {
-        ["SandblastPlayer"] = "sand_vortex",
-        ["ShockAndAwePlayer"] = "fulgurating_strikes",
-    };
-
-    private GloryFinder _finder;
-    private long _gloryContainer;
-
-    private void GlorySearch(long now, Entity player, Actor actor, List<(string id, ActorSkill s)> tracked)
-    {
-        if (tracked.Count == 0) return;
-        var m = tracked[0].s.M;
-        _finder ??= new GloryFinder((a, n) => Gc.Player?.M?.ReadBytes(a, n), Write);
-        var targets = new List<GloryFinder.Target>();
-        foreach (var (id, s) in tracked)
-        {
-            if (!id.EndsWith("#1") || !GloryBuffs.TryGetValue(s.Name, out var buff)) continue;
-            if (!_gloryCaps.TryGetValue(s.Name, out int cap) || cap <= 0)
-                _gloryCaps[s.Name] = cap = s.Stats != null && s.Stats.TryGetValue(GameStat.VirtualMaximumAmountOfGlory, out var c) ? c : 0;
-            if (cap > 0) targets.Add(new GloryFinder.Target { Skill = s.Name, Cap = cap, BuffUp = _buffs.ContainsKey(buff) });
-        }
-        if (targets.Count == 0) return;
-        long container = m.Read<long>(tracked[0].s.Address + CONTAINER_OFFSET);
-        if (container != _gloryContainer)
-        {
-            _gloryContainer = container;
-            Write("gloryRoots", new Dictionary<string, object>
-            {
-                ["container"] = container.ToString("X"),
-                ["actor"] = actor.Address.ToString("X"),
-                ["player"] = player.Address.ToString("X"),
-                ["skills"] = actor.ActorSkills.Select(s => $"{s.Name} {s.Address:X} id={s.Id:X}").ToList(),
-            });
-        }
-        _finder.Tick(now, targets, () =>
-        {
-            var roots = new List<(string, long, int)>();
-            roots.Add(("container", container, 0x800));
-            foreach (var (id, s) in tracked) roots.Add((id, s.Address, 0x400));
-            roots.Add(("actor", actor.Address, 0x1000));
-            roots.Add(("stats", player.GetComponent<Stats>()?.Address ?? 0, 0x400));
-            roots.Add(("buffs", player.GetComponent<Buffs>()?.Address ?? 0, 0x400));
-            roots.Add(("player", player.GetComponent<Player>()?.Address ?? 0, 0x800));
-            return roots;
         });
     }
 

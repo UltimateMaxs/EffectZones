@@ -68,12 +68,6 @@ public class EffectZonesSettings : ISettings
         [Menu("Build Log Skills", "Start of the skill names to follow, separated by commas")]
         public TextNode BuildLogSkills { get; set; } = new TextNode("Sandblast, ShockAndAwe, Engage, Eviscerate, WhispersOfTheDamned, Shroud, Berserk, InfernalCry, WarBanner, RendingDash");
 
-        [Menu("Glory Search", "Also compare the memory around the Glory skills below, to find where the game keeps the current Glory. Turn off once it is found")]
-        public ToggleNode GlorySearch { get; set; } = new ToggleNode(true);
-
-        [Menu("Glory Skills", "Start of the skill names that need Glory, separated by commas")]
-        public TextNode GlorySkills { get; set; } = new TextNode("Sandblast, ShockAndAwe, WarBanner");
-
         [Menu("Max Build Log Lines", "Most lines written per HUD session")]
         public RangeNode<int> MaxBuildLogLines { get; set; } = new RangeNode<int>(150000, 1000, 1000000);
 
